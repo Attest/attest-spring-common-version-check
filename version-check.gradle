@@ -1,0 +1,194 @@
+// attest-spring-common version checker
+// Add to consumer build.gradle: apply from: 'https://raw.githubusercontent.com/Attest/attest-spring-common-version-check/main/version-check.gradle'
+
+import groovy.xml.XmlSlurper
+
+import javax.inject.Inject
+import org.gradle.api.problems.Problems
+import org.gradle.api.problems.Severity
+import org.gradle.api.Project
+
+// Eagerly create task
+abstract class CheckAttestVersionTask extends DefaultTask {
+    @Inject
+    abstract Problems getProblems()
+    
+    @Internal
+    Project theProject
+    
+    @TaskAction
+    void check() {
+        def found = false
+        def updateAvailable = false
+        def currentVer = null
+        def latestVer = null
+        
+        // Check all dependency declarations
+        theProject.configurations.each { config ->
+            config.dependencies.each { dep ->
+                if (dep.group == 'com.askattest' && dep.name == 'attest-spring-common' && !found) {
+                    found = true
+                    def result = doVersionCheck(dep.version, theProject)
+                    if (result) {
+                        updateAvailable = true
+                        currentVer = result.current
+                        latestVer = result.latest
+                    }
+                }
+            }
+        }
+        
+        if (updateAvailable) {
+            // Find exact line number of dependency declaration
+            def buildFile = theProject.buildFile
+            def lineNum = findDepLine(buildFile, 'com.askattest', 'attest-spring-common')
+            
+            // Report via Problems API
+            try {
+                problems.forNamespace('com.askattest.attest-spring-common')
+                    .reporting {
+                        it.id('outdated-dependency', 'Outdated dependency')
+                            .severity(Severity.WARNING)
+                            .withException(new RuntimeException("Dependency version ${currentVer} is outdated (latest: ${latestVer})"))
+                            .documentedAt("https://github.com/Attest/attest-spring-common")
+                            .lineInFileLocation(buildFile.absolutePath, lineNum)
+                            .details("Update to: implementation 'com.askattest:attest-spring-common:${latestVer}'")
+                            .solution("Update dependency version to ${latestVer}")
+                    }
+            } catch (Exception e) {
+                logger.debug("Problems API failed: ${e.message}")
+            }
+            
+            // Emit compiler-style warning matching javac format
+            logger.error("${buildFile.absolutePath}:${lineNum}: warning: [attest-spring-common] dependency version ${currentVer} is outdated (latest: ${latestVer})")
+            logger.error("Update to: implementation 'com.askattest:attest-spring-common:${latestVer}'")
+            logger.error("^")
+            logger.error("1 warning")
+            
+            // Also emit human-readable box
+            logger.lifecycle('')
+            logger.lifecycle('┌─────────────────────────────────────────────────────────────┐')
+            logger.lifecycle('│ attest-spring-common UPDATE AVAILABLE                       │')
+            logger.lifecycle("│ Current: ${currentVer.padRight(51)}│")
+            logger.lifecycle("│ Latest:  ${latestVer.padRight(51)}│")
+            logger.lifecycle('│ https://github.com/Attest/attest-spring-common              │')
+            logger.lifecycle('└─────────────────────────────────────────────────────────────┘')
+            logger.lifecycle('')
+        }
+    }
+    
+    static def doVersionCheck(String current, Project project) {
+        try {
+            def token = findToken(project)
+            
+            if (!token) {
+                return null
+            }
+            
+            def url = new URL('https://maven.pkg.github.com/attest/attest-spring-common/com/askattest/attest-spring-common/maven-metadata.xml')
+            def conn = url.openConnection()
+            conn.setConnectTimeout(3000)
+            conn.setReadTimeout(3000)
+            conn.setRequestProperty('Authorization', "Bearer ${token}")
+            
+            if (conn.responseCode == 200) {
+                def xml = new XmlSlurper().parse(conn.inputStream)
+                def latest = xml.versioning.latest.text()
+                
+                if (current != latest && latest) {
+                    return [current: current, latest: latest]
+                }
+            }
+        } catch (Exception e) {
+            project.logger.debug("Version check failed: ${e.message}")
+        }
+        
+        return null
+    }
+    
+    static def findToken(Project project) {
+        def rootProj = project.rootProject
+        
+        def methodNames = ['getGithubToken', 'getGHToken', 'getGitHubToken', 'githubToken', 'getToken']
+        
+        for (methodName in methodNames) {
+            try {
+                if (rootProj.hasProperty(methodName)) {
+                    def result = rootProj."${methodName}"()
+                    if (result) return result
+                }
+            } catch (Exception ignored) {}
+            
+            try {
+                if (project.hasProperty(methodName)) {
+                    def result = project."${methodName}"()
+                    if (result) return result
+                }
+            } catch (Exception ignored) {}
+            
+            try {
+                if (rootProj.ext.has(methodName)) {
+                    def result = rootProj.ext."${methodName}"()
+                    if (result) return result
+                }
+            } catch (Exception ignored) {}
+            
+            try {
+                if (project.ext.has(methodName)) {
+                    def result = project.ext."${methodName}"()
+                    if (result) return result
+                }
+            } catch (Exception ignored) {}
+        }
+        
+        def propertyNames = ['gpr.key', 'github.token', 'githubToken', 'gh.token']
+        for (propName in propertyNames) {
+            def token = project.findProperty(propName)
+            if (token) return token
+        }
+        
+        def envVars = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_API_TOKEN']
+        for (envVar in envVars) {
+            def token = System.getenv(envVar)
+            if (token) return token
+        }
+        
+        try {
+            def ghToken = "gh auth token".execute().text.trim()
+            if (ghToken && !ghToken.isEmpty() && !ghToken.contains('not logged in')) {
+                return ghToken
+            }
+        } catch (Exception ignored) {}
+        
+        return null
+    }
+    
+    static def findDepLine(File buildFile, String group, String name) {
+        try {
+            def lines = buildFile.readLines()
+            def pattern = ~/${group}:${name}/
+            
+            for (int i = 0; i < lines.size(); i++) {
+                if (lines[i] =~ pattern) {
+                    return i + 1 // Line numbers are 1-based
+                }
+            }
+        } catch (Exception ignored) {}
+        
+        return 1 // Default to line 1 if not found
+    }
+}
+
+// Create task eagerly (needed for finalizedBy reference)
+def versionCheckTask = tasks.create('checkAttestVersion', CheckAttestVersionTask) {
+    description = 'Check for attest-spring-common updates'
+    group = 'verification'
+    theProject = project
+}
+
+// Hook into build tasks
+afterEvaluate {
+    tasks.matching { it.name in ['build', 'assemble', 'compileJava', 'compileKotlin'] }.all {
+        finalizedBy versionCheckTask
+    }
+}
