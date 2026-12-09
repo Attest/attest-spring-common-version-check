@@ -28,7 +28,9 @@ abstract class CheckAttestVersionTask extends DefaultTask {
             config.dependencies.each { dep ->
                 if (dep.group == 'com.askattest' && dep.name == 'attest-spring-common' && !found) {
                     found = true
-                    def result = doVersionCheck(dep.version, theProject)
+                    // Versionless when it comes from attest-spring-common-bom: use the version the BOM gives.
+                    def version = dep.version ?: managedVersion(theProject)
+                    def result = version ? doVersionCheck(version, theProject) : null
                     if (result) {
                         updateAvailable = true
                         currentVer = result.current
@@ -77,6 +79,16 @@ abstract class CheckAttestVersionTask extends DefaultTask {
         }
     }
     
+    static String managedVersion(Project project) {
+        try {
+            return project.extensions.findByName('dependencyManagement')
+                    ?.managedVersions?.get('com.askattest:attest-spring-common')
+        } catch (Exception e) {
+            project.logger.debug("Version check couldn't read the managed version: ${e.message}")
+            return null
+        }
+    }
+
     static def doVersionCheck(String current, Project project) {
         try {
             def token = findToken(project)
